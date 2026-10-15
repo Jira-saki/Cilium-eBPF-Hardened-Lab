@@ -1,0 +1,50 @@
+=====================================================
+Cilium-eBPF-Hardened-Lab Execution Flow
+Target IP: Control Plane = 192.168.150.10
+=====================================================
+
+[Phase 1: Spin up VMs]
+1. cd terraform/environments/local-hob
+2. terraform init && terraform apply -auto-approve
+3. Verify VMs: virsh list --all
+
+[Phase 2: Bootstrap Control Plane (No kube-proxy)]
+1. SSH into controlplane (192.168.150.10)
+2. Run kubeadm:
+   sudo kubeadm init \
+     --apiserver-advertise-address=192.168.150.10 \
+     --pod-network-cidr=10.244.0.0/16 \
+     --skip-phases=addon/kube-proxy
+3. Setup kubeconfig:
+   mkdir -p $HOME/.kube
+   sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+   sudo chown $(id -u):$(id -g) $HOME/.kube/config
+4. Join worker-01 and worker-02 using generated token.
+
+[Phase 3: Deploy eBPF Data Plane (Cilium + Ingress + Hubble)]
+1. helm repo add cilium https://helm.cilium.io/
+2. helm repo update
+3. helm install cilium cilium/cilium --version 1.16.2 \
+     --namespace kube-system \
+     --set kubeProxyReplacement=true \
+     --set k8sServiceHost="192.168.150.10" \
+     --set k8sServicePort=6443 \
+     --set ingressController.enabled=true \
+     --set ingressController.loadbalancerMode=shared \
+     --set l2announcements.enabled=true \
+     --set hubble.relay.enabled=true \
+     --set hubble.ui.enabled=true
+4. Verify: cilium status --wait
+
+[Phase 4: Runtime Security Engine (Falco modern-bpf)]
+1. helm repo add falcosecurity https://falcosecurity.github.io/charts
+2. helm repo update
+3. helm install falco falcosecurity/falco \
+     --namespace falco --create-namespace \
+     --set driver.kind=modern_bpf \
+     --set tty=true
+4. Verify: kubectl logs -l app.kubernetes.io/name=falco -n falco -c falco --tail=20
+
+[Phase 5: Observability Verification]
+1. kubectl port-forward -n kube-system svc/hubble-ui 12000:80 --address 0.0.0.0
+2. Access http://192.168.150.10:12000 from host browser

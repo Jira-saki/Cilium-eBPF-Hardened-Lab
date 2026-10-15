@@ -1,0 +1,21 @@
+# Terraform local state and cache
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# SSH and local secrets
+*.pem
+*.key
+id_rsa
+id_ed25519
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.bak

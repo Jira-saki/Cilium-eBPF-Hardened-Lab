@@ -1,0 +1,29 @@
+🎯 Objective
+เพื่อทดสอบและยืนยันประสิทธิภาพของ Cilium eBPF (Zero-Trust L3/L4/L7 Policies) และ Falco (Runtime Syscall Detection) ในการตรวจจับและบล็อกภัยคุกคามจากภายนอก (External Pentest via Parrot OS) และภายใน (Internal Attackers/Lateral Movement) ภายในเวลา < 1 วินาที
+
+📌 Phase 1: Environment & Network Setup (KVM & K8s)
+[ ] Deploy Parrot OS Security VM: สปอว์น Parrot OS บน KVM (virsh) และเชื่อมต่อ Bridge Interface (192.168.160.0/24)
+[ ] Isolate Workloads: สร้าง payment Namespace แล้วสปอว์น Pods: payment-backend, frontend, และ attacker
+[ ] Expose Service: เปิด NodePort 30080 สำหรับ payment-backend เพื่อรองรับ Ingress Pentesting
+
+📌 Phase 2: External Pentesting & Ingress Validation (Red vs. Blue)
+[ ] Port Discovery (Red): รัน Port Scanning จาก Parrot OS VM ไปยัง NodePort 30080
+[ ] Valid L7 Traffic (Red): ส่ง HTTP Request GET /pay ➔ Expected Result: 200 OK
+[ ] Unauthorized L7 Traffic (Red): ส่ง HTTP Request GET /admin หรือ POST /pay
+[ ] eBPF Enforcement (Blue): ตรวจสอบ Hubble UI เพื่อยืนยันว่า Cilium L7 Envoy Proxy สั่ง HTTP 403 Forbidden ทันที
+
+📌 Phase 3: Internal Pentesting & Zero-Trust Validation (Lateral Movement)
+[ ] Lateral Attack (Red): ยิงทราฟฟิกตรงจาก attacker Pod ไปยัง payment-backend ภายใน Cluster
+[ ] L3/L4 Default-Deny (Blue): ตรวจสอบ Cilium eBPF NetworkPolicy ว่าทำการบล็อกทราฟฟิกโดยตรงที่ Kernel Level
+[ ] Hubble Verification: ยืนยันใน Hubble UI/CLI ว่าสถานะทราฟฟิกขึ้นเป็น DROPPED (Connection Timeout)
+
+📌 Phase 4: Host & Runtime Threat Detection (Falco & Falco Talon)
+[ ] Sensitive File Access: จำลองคำสั่ง kubectl exec payment-backend -- cat /etc/shadow
+[ ] Package Execution: จำลองคำสั่ง kubectl exec payment-backend -- apt-get update
+[ ] Syscall Alerting (Blue): ตรวจสอบ Log ของ Falco (kubectl logs -n falco) ว่าจับ Syscall Anomaly ได้ Real-time
+[ ] Automated Containment (Blue): ยืนยันว่า Falco Talon สั่งแปะ Label status=quarantined หรือสั่ง Delete Pod เพื่อ Self-Healing ใน < 1s
+
+📌 Phase 5: Documentation & Proof of Concept (PoC)
+[ ] Hubble UI Screenshots: เซฟรูป Flow Diagram ตอนทราฟฟิกโดน Cilium สั่ง DROPPED / 403
+[ ] Falco Logs Evidence: แคปรูป Terminal Logs ของ Falco Alerts ตอนตรวจพบการบุกรุก
+[ ] GitHub & Portfolio Update: อัปเดต PoC ทั้งหมดลงใน README.md ของ Branch ใหม่ เพื่อใช้เป็น LinkedIn/Resume Portfolio

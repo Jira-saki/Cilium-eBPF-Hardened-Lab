@@ -96,7 +96,7 @@ resource "libvirt_cloudinit_disk" "node_init" {
   name     = "${each.key}-init.iso"
   pool     = libvirt_pool.cilium_pool.name
   user_data = templatefile("${path.module}/../../../cloud-init/common-k8s.cfg", {
-    ssh_key = file("~/.ssh/id_ed25519.pub")
+    ssh_key = fileexists(pathexpand("~/.ssh/id_ed25519.pub")) ? file(pathexpand("~/.ssh/id_ed25519.pub")) : ""
   })
 }
 

@@ -24,7 +24,7 @@ jobs:
 
       - name: Terraform Init & Validate (Offline)
         run: |
-          cd terraform/environments/prod
+          cd terraform/environments/local-hob
           terraform init -backend=false
           terraform validate
 

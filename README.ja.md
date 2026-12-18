@@ -1,128 +1,188 @@
-# eBPF・Cilium・Falco によるエンタープライズ Kubernetes セキュリティ & オブザーバビリティ
+# Cilium eBPF Hardened Kubernetes Lab: ゼロトラストネットワーキング & ランタイム自動封じ込め
 
 🌐 **Language:** [English](README.md) | 日本語
 
 ---
 
-## 1. プロジェクト概要と目的
+## 1. エグゼクティブサマリー
 
-本プロジェクトは、Linux 上の **Extended Berkeley Packet Filter (eBPF)** を用いて、堅牢化(Hardened)された Kubernetes 環境を構築・検証するものです。eBPF が従来のネットワークパイプライン(iptables/kube-proxy)を置き換え、パフォーマンスのボトルネック、カーネルレベルのランタイムセキュリティ、ネットワークトラフィックの詳細な可観測性(Deep Observability)に取り組みます。
+本リポジトリは、**Linux eBPF** を中核技術として構築した堅牢化(Hardened) Kubernetes プラットフォームの検証・実装プロジェクトです。従来の `iptables` ベースの `kube-proxy` や受動的なアラート監視に依存せず、カーネルおよび Envoy レベルで **アイデンティティベースの L3/L4/L7 ゼロトラスト・ネットワークポリシー** を適用し、さらに **ランタイム脅威の自動封じ込め(約 7 秒でのセルフヒーリング / MTTR)** を実現しています。
 
-### 主な目的
+> **本アーキテクチャの意義:** 従来の境界型ファイアウォールや `iptables` チェインは規模拡大に伴い性能が線形劣化($O(N)$)し、Pod 間の L7 ペイロードやコンテナ内のシステムコールを検査できません。**Cilium eBPF**($O(1)$ のマップ参照 + Envoy による L7 検査)と **Falco (`modern_ebpf`) + Falco Talon** を統合することで、ネットワーク通信からカーネルのシステムコール実行までを一貫して保護する多層防御(Defense-in-Depth)を実現しています。
 
-- eBPF を活用した **Cilium CNI** を導入し、kube-proxy 不要のサービスルーティング(eBPF Host-Routing)を実現する。
-- L3/L4 および L7(アプリケーションプロトコルフィルタリング)の両レベルで **ゼロトラストネットワークアーキテクチャ(ZTNA)** ポリシーを適用する。
-- **Hubble** を導入し、ネットワークフローの可観測性とサービス依存関係マッピングを実現する。
-- **Falco**(Modern eBPF エンジン)でリアルタイムのカーネルレベル脅威検知を構築する。
-- セキュアな SSH トンネル経由で **Headlamp Dashboard** からクラスタをリモート管理する。
+![本番クラスタアーキテクチャ (AWS EKS + ゼロトラスト)](docs/00_ebpf_eks_falco.png)
 
 ---
 
-## 2. システムアーキテクチャとラボ仕様
+## 2. システムアーキテクチャとラボ検証環境
+
+上記の参照アーキテクチャを、Terraform によってプロビジョニングした **3 ノード構成の ThinkPad Kubernetes クラスタ**(KVM/libvirt)上でエンドツーエンドに構築・検証しています。
+
+### クラスタ・プラットフォーム構成
+
+| コンポーネント | 仕様 / バージョン | 役割とセキュリティ上の目的 |
+| --- | --- | --- |
+| **ホストハードウェア** | Lenovo ThinkPad (Intel i7 / 64 GB RAM) | KVM/libvirt ハイパーバイザ(`192.168.160.0/24` 分離 NAT ネットワーク) |
+| **Kubernetes ノード** | 3 ノード構成: `cilium-controlplane` (2 vCPU / 8 GB), `cilium-worker-01` (4 vCPU / 16 GB), `cilium-worker-02` (4 vCPU / 16 GB) | ノード間 eBPF ルーティングおよびワークロード耐障害性の検証用マルチノード構成 |
+| **Kubernetes & ランタイム** | Kubernetes `v1.30.14` / `containerd` | `kubeadm` にて `--skip-phases=addon/kube-proxy` を指定し kube-proxy レスで構築 |
+| **CNI & L7 プロキシ** | **Cilium** (`kubeProxyReplacement=true`) + **Envoy DaemonSet** | eBPF Host-Routing、Socket LB、およびインライン L7 HTTP ポリシー制御 |
+| **オブザーバビリティ** | **Hubble Relay & Hubble UI** | `3/3 nodes` 横断でのカーネル由来 L3/L4/L7 フロー可視化 |
+| **ランタイム脅威検知** | **Falco** (`modern_ebpf`) + **Falcosidekick** | CO-RE 対応カーネルシステムコールセンサーおよび Webhook によるアラート転送 |
+| **自動封じ込め (SOAR)** | **Falco Talon** | イベント駆動型レスポンスエンジン(`kubernetes:terminate`, `grace_period_seconds: 0`) |
+| **IaC & Shift-Left 検査** | Terraform (`dmacvicar/libvirt`), Cloud-Init, Checkov, Trivy | デプロイ前の静的脆弱性・設定ミス検査を組み込んだ再現可能な基盤構築 |
+
+### 3 層アプリケーション構成 (`namespace: web-app`)
+
+検証用ワークロードには **Pod Security Standards (`baseline`)** と厳格な最小権限の East-West 通信制御を適用しています。
 
 ```text
-[ 管理クライアント ]
-  MacBook Pro (Apple Silicon M3)
-  ├── Headlamp GUI ダッシュボード (SSH トンネル経由 ポート 16443)
-  └── Hubble UI フロー可視化 (SSH トンネル経由 ポート 12000)
+  [ frontend (nginx:alpine) ]
          │
-         │  SSH ローカルポートフォワーディング
-         ▼
-[ ラボホストマシン ]
-  Lenovo ThinkPad (Ubuntu Server OS, サブネット: 10.47.149.0/24)
-  └── KVM / プライベート仮想ネットワーク (192.168.160.0/24)
-         ├── コントロールプレーン (ubuntu - 192.168.160.10) [NoSchedule Taint]
-         └── ワーカーノード       (cilium-worker-01 - 192.168.160.11)
+         ├──► GET /        ──► [ backend (httpbin:80) ]   ──► 200 OK (L7 許可)
+         ├──► GET /admin   ──► [ backend (httpbin:80) ]   ──► 403 Forbidden (L7 Envoy 拒否)
+         └──► TCP :6379    ──► [ db (redis:alpine:6379) ] ──► Operation timed out (L3/L4 eBPF ドロップ)
+                                      ▲
+                                      │ TCP :6379 (app=backend からのみ許可)
+                              [ backend (httpbin:80) ]
 ```
 
-| コンポーネント | 技術詳細 |
-| --- | --- |
-| Kubernetes バージョン | v1.30.14 |
-| コンテナランタイム | containerd |
-| ホスト環境 | ThinkPad ホスト (10.47.149.53) / KVM ブリッジネットワーク (192.168.160.0/24) |
-| 管理クライアント | macOS (Apple Silicon M3)、SSH トンネル経由で接続 |
-| ネットワーク & ポリシー | Cilium v1.16+ (kube-proxy 置換、eBPF TC/XDP、Socket LB) |
-| オブザーバビリティ | Hubble Relay & Hubble UI |
-| ランタイムセキュリティ | Falco (Modern eBPF ドライバエンジン) |
-| クラスタ管理 | Headlamp Kubernetes Web/デスクトップダッシュボード |
+---
+
+## 3. 多層防御セキュリティコントロール一覧
+
+| セキュリティ層 | 実装したコントロール | 導入理由とセキュリティ効果 |
+| --- | --- | --- |
+| **L3/L4 マイクロセグメンテーション** | `CiliumNetworkPolicy` (`allow-backend-to-db-only`) | 侵害された `frontend` から `db` (Redis:6379) への直接的なラテラルムーブメントをカーネル層の eBPF アイデンティティマップ($O(1)$)で遮断。 |
+| **L7 API パスフィルタリング** | `CiliumNetworkPolicy` (`allow-frontend-to-backend-l7`) | HTTP メソッド・パス単位のホワイトリスト制御(`GET ^/$` のみ許可)を強制し、`/admin` 等の不正アクセスをアプリ到達前に Envoy で拒否。 |
+| **カーネルシステムコール検知** | Falco (`modern_ebpf` エンジン) | カーネルモジュール追加のリスクなしに `openat` や `execve` を監視し、`/etc/shadow` 等の機密ファイル参照を即座に検知。 |
+| **自動封じ込め・復旧** | Falcosidekick -> Falco Talon (`talon-rules.yaml`) | 人手による対応遅延を排除し、侵害された Pod を即座に強制終了(`grace_period_seconds: 0`)させるとともに ReplicaSet による自動復旧を実施。 |
+| **Shift-Left IaC ガバナンス** | Checkov / Trivy + Kyverno/Cosign マニフェスト | デプロイ前に Terraform / Kubernetes の設定不備を検出し、コンテナイメージ署名検証ポリシーを定義。 |
 
 ---
 
-## 3. 中核技術と技術的詳細
+## 4. 実装・検証・概念実証 (PoC)
 
-### 3.1 Extended Berkeley Packet Filter (eBPF)
+### マイルストーン 3: ゼロトラストポリシー適用 (L3/L4 & L7)
 
-eBPF は、カーネルのソースコードを変更したり追加のカーネルモジュールをロードしたりすることなく、Linux カーネル内でサンドボックス化されたコードを直接実行できる技術です。ネットワークソケットイベント、システムコール、トレースポイント、kprobe などの重要なイベントを、非常に低いオーバーヘッドで効率的にフックできます。
+`manifests/policies/cilium-3tier-policies.yaml` に 2 つの `CiliumNetworkPolicy` を適用しました。
+1. **`allow-frontend-to-backend-l7`**: `app=frontend` から `app=backend` (TCP `80`) への Ingress について、HTTP `GET ^/$` のみを許可。
+2. **`allow-backend-to-db-only`**: `app=backend` から `app=db` (TCP `6379`) への Ingress のみを許可。
 
-### 3.2 Cilium とアイデンティティベースセキュリティ
+![Backend Ingress 用 Cilium L7 ポリシーエディタ](docs/03_cilium_policy_editor_l7_backend.png)
 
-Cilium は、コンテナ環境で絶えず変動する IP アドレスとポートに依存する従来のトラフィックフィルタリングをやめ、**セキュリティアイデンティティ** を使用します。
+**検証コマンド (`frontend` Pod 内で実行):**
 
-- **アイデンティティの割り当て:** Cilium は Kubernetes ラベルに基づき、各 Pod に固有の数値アイデンティティ(メタデータ ID)を割り当てます。
-- **カーネルレベルの適用:** ポリシーは eBPF Map を通じてカーネル層で検証されるため、ネットワークポリシーの評価は $O(1)$ で動作します(iptables は $O(N)$)。
+```bash
+# 1. 許可された L7 HTTP パス ──► 期待値: 200 OK
+kubectl exec -n web-app deploy/frontend -- curl -s -o /dev/null -w "%{http_code}\n" http://backend-svc/
 
-### 3.3 Hubble によるオブザーバビリティ
+# 2. 不正な L7 HTTP パス ──► 期待値: 403 Forbidden (Envoy L7 プロキシによる拒否)
+kubectl exec -n web-app deploy/frontend -- curl -s -o /dev/null -w "%{http_code}\n" http://backend-svc/admin
 
-Hubble は Cilium の eBPF Map から直接フローログを取得し、以下の情報をリアルタイムで確認できます。
+# 3. Redis への不正な L3/L4 ラテラルアクセス ──► 期待値: Operation timed out (eBPF カーネルドロップ)
+kubectl exec -n web-app deploy/frontend -- nc -zv -w 2 db-svc 6379
+```
 
-- 送信元・宛先のセキュリティアイデンティティ
-- IP、ポート、L4 プロトコル
-- L7 情報(HTTP メソッド、URL、ステータスコード、Kafka/gRPC メタデータ)
-- カーネルによるパケットドロップ理由(Policy Denied、Connection Dropped)
+**実測結果:**
 
-### 3.4 Falco ランタイムセキュリティ
+| テストケース | 通信経路 | 出力結果 | 適用された制御機構 |
+| --- | --- | --- | --- |
+| 正規 API リクエスト | `frontend -> backend-svc:80` (`GET /`) | **`200`** (許可) | Cilium L7 Envoy ポリシー一致 |
+| 管理パスへの不正アクセス | `frontend -> backend-svc:80` (`GET /admin`) | **`403`** (拒否) | Cilium L7 Envoy プロキシによる遮断 |
+| DB への直接ラテラル通信 | `frontend -> db-svc:6379` (TCP) | **`Operation timed out`** | Cilium L3/L4 eBPF カーネルドロップ |
 
-Falco はクラウドネイティブなランタイムセキュリティセンサーです。Modern eBPF エンジンで Linux システムコール(`openat`、`execve`、`connect` など)を捕捉し、シグネチャルールと照合して以下のような異常を検知します。
-
-- パスワードファイル(`/etc/shadow`)へのアクセス
-- コンテナ内でのインタラクティブシェルの起動
-- 不審なバイナリの実行
-
----
-
-## 4. 実装・検証・概念実証(PoC)
-
-### マイルストーン 1: マルチノード構成とワークロード分離
-
-- **構築:** コントロールプレーンに Taint(`node-role.kubernetes.io/control-plane:NoSchedule`)を設定した 2 ノードクラスタを構成。
-- **結果:** アプリケーションのワークロードはすべて `cilium-worker-01` で稼働し、管理系の `ubuntu` が Headlamp Dashboard を通じて全体を制御。
-
-> **図 1:** クラスタのワークロードとマルチノードトポロジーマップ
-> ![クラスタのワークロードとマルチノードトポロジーマップ](docs/00_k8s_cluster_workload_topology.png)
-
-### マイルストーン 2: カーネルレベルのランタイム脅威検知(Falco)
-
-- **テスト:** ワーカーノード上で `/etc/shadow` の読み取りと `/bin` 配下へのファイル書き込みを試み、攻撃を模擬。
-- **結果:** Falco Modern eBPF プローブがシステムコールを即座に捕捉し、Notice・Error レベルのイベントをリアルタイムでコンソールに通知。
-
-> **図 2:** 機密ファイルへのアクセスを捕捉する Falco ランタイム脅威検知
-> ![Falco ランタイム脅威検知](docs/02_falco_runtime_threat_detection.png)
-
-### マイルストーン 3: ゼロトラスト eBPF ネットワークポリシー(L3/L4 適用)
-
-- **ポリシー:** `backend` Pod が `frontend` Pod からの TCP ポート 80 のトラフィックのみを受け付けるよう `CiliumNetworkPolicy` を作成。
-- **テスト:** `attacker` Pod から `backend` へリクエストを送信。
-- **結果:** eBPF がカーネルレベルでパケットを即座にドロップし、アプリケーションには一切届かない。Hubble UI は `DROPPED` ステータスを赤線で表示。
-
-> **図 3:** ゼロトラスト L3/L4 ネットワークポリシーの適用とドロップされたフローを示す Hubble UI
-> ![Hubble UI のドロップされたフロー](docs/04_cilium_network_policy_dropped_flows.png)
-
-### マイルストーン 4: 詳細なアプリケーションフィルタリング(L7 HTTP プロトコルポリシー)
-
-- **ポリシー:** HTTP レベルのフィルタリングへ拡張し、`GET /` のみを許可、それ以外のリクエストは拒否。
-- **テスト:**
-  - `frontend` が `GET /` を呼び出し → **HTTP 200 OK**
-  - `frontend` が `GET /admin` または `HEAD /` を呼び出し → **HTTP 403 Forbidden**
-  - `attacker` がアクセス → L3/L4 でブロック(**タイムアウト**)
-- **結果:** eBPF がソケットリダイレクションにより Envoy Proxy 経由でリクエストを転送し、HTTP ヘッダーを詳細に検査。Hubble UI は 200(転送)と 403(拒否)の結果を明確に区別して表示。
-
-> **図 4:** Cilium L7 HTTP プロトコルフィルタリングとオブザーバビリティ
-> ![Cilium L7 HTTP フィルタリング](docs/05_cilium_l7_http_filtering.png)
+![L7 200/403 および L3/L4 タイムアウトのターミナル検証結果](docs/04_frontend-curl-result.png)
 
 ---
 
-## 5. まとめと重要なポイント
+### マイルストーン 4: Hubble UI によるオブザーバビリティ
 
-- **大規模環境でのパフォーマンス:** eBPF は iptables のルーティングテーブル肥大化に起因する性能問題を解消し、経路検索とポリシー適用を低く安定したレイテンシで実現します。
-- **真の多層防御:** Cilium(ネットワークレベルの入出力制御)と Falco(ホスト内のシステムコール挙動の監視)の連携により、ネットワーク境界からカーネルランタイムまで包括的に保護します。
-- **実用的なオブザーバビリティ:** Hubble はリアルタイムのネットワークデバッグを可能にし、問題の原因がアプリケーションコード(HTTP 4xx/5xx)かシステムのセキュリティルール(eBPF によるドロップ)かを即座に特定できます。
+Hubble Relay および Hubble UI により、サイドカープロキシやアプリ改修なしで **`3/3 nodes`** 全体のリアルタイム eBPF フローテレメトリを集約・可視化しています。
+
+- **緑の `forwarded` / `redirected` フロー:** 正常な `frontend -> backend:80` 通信(L7 検査のため Envoy へ `redirected` 後、`forwarded`)および `kube-dns` 名前解決を表示。
+- **赤の実線 `dropped` (L3/L4):** `frontend -> db:6379` への TCP パケットが、コネクション確立前にカーネル層でドロップされたことを表示。
+- **赤の破線 `dropped` (L7):** `frontend -> backend:80` において、`-> GET /admin 0ms` が L7 ヘッダー検査後に Envoy によって `dropped` と判定されたことを表示。
+
+![Hubble UI ライブサービスマップと L3/L4/L7 フロー判定](docs/05_hubble_ui_zero_trust_l3_l4_l7.png)
+
+---
+
+### マイルストーン 5: ランタイムセキュリティと自動修復 (Automated Remediation)
+
+Falco (`modern_ebpf`)、Falcosidekick、および Falco Talon を有効化した状態で、稼働中の `frontend` コンテナ内から機密情報窃取を模擬するコマンドを実行し、自動封じ込めを検証しました。
+
+**攻撃シミュレーションコマンド:**
+
+```bash
+kubectl exec -n web-app deploy/frontend -- cat /etc/shadow
+```
+
+**自動封じ込めチェーン (`kubernetes/security/falco/talon-rules.yaml`):**
+1. **検知 (Detect):** Falco (`modern_ebpf`) がシステムコールを捕捉し、**`"Read sensitive file untrusted"`** ルールを発火。
+2. **連携 (Route):** Falcosidekick が Webhook 経由で Falco Talon へアラートイベントを送信(**HTTP POST 200**)。
+3. **封じ込め (Contain):** Falco Talon が **`"Terminate Pod Reading Sensitive File"`** (`k8s.ns.name=web-app`) に一致させ、`kubernetes:terminate` (`grace_period_seconds: 0`) を即時実行。
+4. **自己修復 (Self-Heal):** 侵害された Pod `frontend-c48f4896d-bv2bb` は即座に強制終了され、Kubernetes ReplicaSet が `cilium-worker-01` 上に新しい Pod `frontend-c48f4896d-4qjlj` を再生成しました(イメージ取得〜コンテナ起動まで **約 7 秒**、`backend` および `db` への影響はゼロ)。
+
+**確認コマンド:**
+
+```bash
+kubectl get pods -n web-app
+kubectl get events -n web-app --sort-by='.lastTimestamp' | tail -n 10
+```
+
+![Falco Talon による自動強制終了と約 7 秒でのセルフヒーリング](docs/06_falco_talon_auto_terminate_self_healing.png)
+
+---
+
+## 5. リポジトリ構成
+
+```text
+Cilium-eBPF-Hardened-Lab/
+├── cloud-init/
+│   └── common-k8s.cfg                        # VM 初期設定 (swap 無効化, sysctl, containerd, kubeadm v1.30)
+├── docs/                                     # アーキテクチャ図および検証済み PoC スクリーンショット
+├── kubernetes/
+│   ├── apps/                                 # 堅牢化ワークロードの base/overlays (Kustomize)
+│   ├── argocd/                               # GitOps Application 定義 (local, prod, monitoring)
+│   ├── ingress/                              # Ingress 設定サンプル
+│   ├── observability/                        # PrometheusRule, ServiceMonitor, Fluent Bit, Metrics Server
+│   └── security/
+│       ├── falco/talon-rules.yaml            # Falco Talon 自動 Pod 強制終了ルール
+│       ├── kyverno-cosign.yaml               # イメージ署名検証ポリシー
+│       └── seccomp/                          # カスタム Seccomp プロファイル (block-mkdir.json) と検証用 Pod
+├── manifests/
+│   ├── 3tier-app/3tier-app.yaml              # web-app Namespace + frontend / backend / db の定義
+│   └── policies/cilium-3tier-policies.yaml   # L3/L4 & L7 CiliumNetworkPolicy 定義
+├── scripts/                                  # 運用補助スクリプト
+├── terraform/
+│   ├── environments/local-hob/main.tf        # 3 ノード KVM/libvirt クラスタ構築定義
+│   └── modules/                              # 再利用可能な Terraform モジュール (vpc, network, security, compute, observability)
+├── tests/
+│   └── spike-test.js                         # k6 負荷 / HPA スパイクテストスクリプト
+├── README.md                                 # 英語ドキュメント
+└── README.ja.md                              # 日本語ドキュメント
+```
+
+---
+
+## 6. クイックスタート & 動作確認
+
+```bash
+# 1. 3 ノード KVM クラスタのプロビジョニング
+cd terraform/environments/local-hob
+terraform init && terraform apply
+
+# 2. kube-proxy なしで kubeadm を初期化し、Cilium + Hubble UI を導入
+cilium install --set kubeProxyReplacement=true \
+  --set k8sServiceHost=<CONTROL_PLANE_IP> --set k8sServicePort=6443
+cilium status --wait
+cilium hubble enable --ui
+
+# 3. 3 層アプリとゼロトラストポリシーの適用
+kubectl apply -f manifests/3tier-app/3tier-app.yaml
+kubectl apply -f manifests/policies/cilium-3tier-policies.yaml
+
+# 4. ワークロード確認および Hubble UI の起動
+kubectl get pods -n web-app
+cilium hubble ui
+```

@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: falco-talon-rules
+  namespace: falco
+data:
+  rules.yaml: |
+    - rule: Terminate Pod Reading Sensitive File
+      match:
+        rules:
+          - Read sensitive file untrusted
+        output_fields:
+          - k8s.ns.name=web-app
+      actions:
+        - action: Terminate Pod
+          actionner: kubernetes:terminate
+          parameters:
+            grace_period_seconds: 0

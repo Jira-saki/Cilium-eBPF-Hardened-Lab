@@ -1,128 +1,188 @@
-# Enterprise Kubernetes Security & Observability with eBPF, Cilium, and Falco
+# Cilium eBPF Hardened Kubernetes Lab: Zero-Trust Networking & Automated Runtime Remediation
 
 🌐 **Language:** English | [日本語](README.ja.md)
 
 ---
 
-## 1. Project Overview & Objectives
+## 1. Executive Summary
 
-This project builds and tests a hardened Kubernetes environment using **Extended Berkeley Packet Filter (eBPF)** on Linux. eBPF replaces the traditional network pipeline (iptables/kube-proxy), addressing performance bottlenecks, kernel-level runtime security, and deep network traffic observability.
+This repository implements a production-style, hardened Kubernetes platform powered by **Linux eBPF**. Instead of relying on legacy `iptables`-based `kube-proxy` and passive alerting, the cluster enforces **identity-aware L3/L4/L7 Zero-Trust network policies** at kernel/Envoy speed and pairs them with **automated runtime threat containment** (sub-10s MTTR self-healing).
 
-### Key Objectives
+> **Why this architecture matters:** Traditional perimeter firewalls and `iptables` chains degrade linearly ($O(N)$) at scale and cannot inspect East-West L7 payloads or container syscalls. Combining **Cilium eBPF** ($O(1)$ map lookups + Envoy L7 inspection) with **Falco (`modern_ebpf`) + Falco Talon** provides true defense-in-depth from packet ingress to Linux kernel syscalls.
 
-- Deploy **Cilium CNI** powered by eBPF for kube-proxy-free service routing (eBPF Host-Routing).
-- Enforce **Zero-Trust Network Architecture (ZTNA)** policies at both L3/L4 and L7 (application protocol filtering).
-- Install **Hubble** for network flow observability and service dependency mapping.
-- Deploy real-time, kernel-level threat detection with **Falco** (Modern eBPF engine).
-- Manage the cluster remotely through secure SSH tunnels to the **Headlamp Dashboard**.
+![Production Cluster Architecture (AWS EKS + Zero-Trust)](docs/00_ebpf_eks_falco.png)
 
 ---
 
 ## 2. System Architecture & Lab Specifications
 
-```text
-[ Management Client ]
-  MacBook Pro (Apple Silicon M3)
-  ├── Headlamp GUI Dashboard (Port 16443 via SSH Tunnel)
-  └── Hubble UI Flow Visualizer (Port 12000 via SSH Tunnel)
-         │
-         │  SSH Local Port Forwarding
-         ▼
-[ Lab Host Machine ]
-  Lenovo ThinkPad (Ubuntu Server OS, Subnet: 10.47.149.0/24)
-  └── KVM / Private Virtual Network (192.168.160.0/24)
-         ├── Control Plane (ubuntu - 192.168.160.10) [NoSchedule Taint]
-         └── Worker Node   (cilium-worker-01 - 192.168.160.11)
-```
+The reference architecture above is validated end-to-end on a dedicated **3-node ThinkPad Kubernetes cluster** (KVM/libvirt provisioned via Terraform) mirroring a production multi-node Zero-Trust topology.
 
-| Component | Technical Details |
-| --- | --- |
-| Kubernetes Version | v1.30.14 |
-| Container Runtime | containerd |
-| Host Environment | ThinkPad Host (10.47.149.53) / KVM Bridged Network (192.168.160.0/24) |
-| Management Client | macOS (Apple Silicon M3) connected via SSH tunnels |
-| Networking & Policy | Cilium v1.16+ (kube-proxy replacement, eBPF TC/XDP, Socket LB) |
-| Observability | Hubble Relay & Hubble UI |
-| Runtime Security | Falco (Modern eBPF driver engine) |
-| Cluster Management | Headlamp Kubernetes Web/Desktop Dashboard |
+### Cluster & Platform Stack
+
+| Component | Specification / Version | Purpose & Security Role |
+| --- | --- | --- |
+| **Host Hardware** | Lenovo ThinkPad (Intel i7 / 64 GB RAM) | Bare-metal KVM/libvirt hypervisor (`192.168.160.0/24` isolated NAT) |
+| **Kubernetes Nodes** | 3 Nodes: `cilium-controlplane` (2 vCPU / 8 GB), `cilium-worker-01` (4 vCPU / 16 GB), `cilium-worker-02` (4 vCPU / 16 GB) | Multi-node scheduling to validate cross-node eBPF routing and workload resilience |
+| **Kubernetes & Runtime** | Kubernetes `v1.30.14` / `containerd` | Bootstrapped via `kubeadm` with `--skip-phases=addon/kube-proxy` |
+| **CNI & L7 Proxy** | **Cilium** (`kubeProxyReplacement=true`) + **Envoy DaemonSet** | eBPF Host-Routing, Socket LB, and inline L7 HTTP policy enforcement |
+| **Observability** | **Hubble Relay & Hubble UI** | Kernel-sourced L3/L4/L7 flow visibility across `3/3 nodes` |
+| **Runtime Detection** | **Falco** (`modern_ebpf`) + **Falcosidekick** | CO-RE kernel syscall sensor streaming alerts via HTTP webhook |
+| **Automated Remediation** | **Falco Talon** | Event-driven response engine executing `kubernetes:terminate` (`grace_period_seconds: 0`) |
+| **IaC & Shift-Left** | Terraform (`dmacvicar/libvirt`), Cloud-Init, Checkov, Trivy | Reproducible infrastructure with pre-apply static security scanning |
+
+### 3-Tier Application Topology (`namespace: web-app`)
+
+The test workload enforces **Pod Security Standards (`baseline`)** and strict least-privilege East-West communication:
+
+```text
+  [ frontend (nginx:alpine) ]
+         │
+         ├──► GET /        ──► [ backend (httpbin:80) ]   ──► 200 OK (L7 Allowed)
+         ├──► GET /admin   ──► [ backend (httpbin:80) ]   ──► 403 Forbidden (L7 Envoy Drop)
+         └──► TCP :6379    ──► [ db (redis:alpine:6379) ] ──► Operation timed out (L3/L4 eBPF Drop)
+                                      ▲
+                                      │ TCP :6379 (Allowed only from app=backend)
+                              [ backend (httpbin:80) ]
+```
 
 ---
 
-## 3. Core Technologies & Technical Deep-Dive
+## 3. Defense-in-Depth Security Controls
 
-### 3.1 Extended Berkeley Packet Filter (eBPF)
-
-eBPF lets developers run sandboxed code directly inside the Linux kernel, without modifying kernel source code or loading additional kernel modules. It can efficiently hook key events such as network socket events, syscalls, tracepoints, and kprobes, with very low overhead.
-
-### 3.2 Cilium & Identity-Based Security
-
-Cilium abandons traditional traffic filtering based on IP addresses and ports, which change constantly in container environments, and uses **Security Identity** instead:
-
-- **Identity Allocation:** Cilium assigns each Pod a numeric identity (metadata ID) based on its Kubernetes labels.
-- **Kernel-level Enforcement:** Policies are checked in the kernel through eBPF maps, so Network Policy evaluation runs in $O(1)$, versus $O(N)$ for iptables.
-
-### 3.3 Hubble Observability
-
-Hubble reads flow logs directly from Cilium's eBPF maps, enabling real-time network inspection of:
-
-- Source & destination security identity
-- IP, port, and L4 protocol
-- L7 data (HTTP methods, URLs, status codes, Kafka/gRPC metadata)
-- Kernel packet-drop reasons (Policy Denied, Connection Dropped)
-
-### 3.4 Falco Runtime Security
-
-Falco is a cloud-native runtime security sensor. Using the Modern eBPF engine, it captures Linux system calls (e.g., `openat`, `execve`, `connect`) and matches them against signature rules to detect anomalies such as:
-
-- Access to password files (`/etc/shadow`)
-- Interactive shells opened inside containers
-- Execution of unexpected binaries
+| Security Layer | Control Implemented | Why It Matters |
+| --- | --- | --- |
+| **L3/L4 Microsegmentation** | `CiliumNetworkPolicy` (`allow-backend-to-db-only`) | Prevents lateral movement from a compromised `frontend` directly to `db` (Redis:6379) using kernel-level eBPF identity maps ($O(1)$ lookup). |
+| **L7 API Path Filtering** | `CiliumNetworkPolicy` (`allow-frontend-to-backend-l7`) | Enforces HTTP method & path allowlisting (`GET ^/$` only); blocks unauthorized endpoints like `/admin` at the Envoy proxy before reaching application logic. |
+| **Kernel Syscall Detection** | Falco (`modern_ebpf` driver) | Monitors Linux syscalls (`openat`, `execve`) without kernel module risk, immediately detecting sensitive file reads such as `/etc/shadow`. |
+| **Automated Containment** | Falcosidekick -> Falco Talon (`talon-rules.yaml`) | Eliminates human response delay by immediately terminating compromised pods (`grace_period_seconds: 0`) while ReplicaSets self-heal cleanly. |
+| **Shift-Left IaC Governance** | Checkov & Trivy + Kyverno/Cosign manifests | Catches Terraform/Kubernetes misconfigurations before deployment and defines supply-chain verification controls. |
 
 ---
 
 ## 4. Implementation, Verification & Proof of Concept
 
-### Milestone 1: Multi-Node Architecture & Workload Isolation
+### Milestone 3: Zero-Trust Policy Enforcement (L3/L4 & L7)
 
-- **Setup:** Configured a 2-node cluster with a taint on the control plane (`node-role.kubernetes.io/control-plane:NoSchedule`).
-- **Result:** All application workloads run on `cilium-worker-01`, while the management plane on `ubuntu` oversees the cluster through the Headlamp Dashboard.
+Applied two `CiliumNetworkPolicy` manifests in `manifests/policies/cilium-3tier-policies.yaml`:
+1. **`allow-frontend-to-backend-l7`**: Allows ingress to `app=backend` on TCP `80` from `app=frontend` **only** for HTTP `GET ^/$`.
+2. **`allow-backend-to-db-only`**: Allows ingress to `app=db` on TCP `6379` **only** from `app=backend`.
 
-> **Figure 1:** Cluster Workload and Multi-Node Topology Map
-> ![Cluster Workload and Multi-Node Topology Map](docs/00_k8s_cluster_workload_topology.png)
+![Cilium L7 Policy Editor for Backend Ingress](docs/03_cilium_policy_editor_l7_backend.png)
 
-### Milestone 2: Kernel-level Runtime Threat Detection (Falco)
+**Verification Commands (executed inside `frontend` Pod):**
 
-- **Test:** Simulated attack behavior on the worker node by trying to read `/etc/shadow` and write files under `/bin`.
-- **Result:** The Falco Modern eBPF probe captured the system calls immediately and emitted Notice- and Error-level events to the console in real time.
+```bash
+# 1. Authorized L7 HTTP path -> Expected: 200 OK
+kubectl exec -n web-app deploy/frontend -- curl -s -o /dev/null -w "%{http_code}\n" http://backend-svc/
 
-> **Figure 2:** Falco Runtime Threat Detection capturing Sensitive File Access
-> ![Falco Runtime Threat Detection](docs/02_falco_runtime_threat_detection.png)
+# 2. Unauthorized L7 HTTP path -> Expected: 403 Forbidden (Envoy L7 Proxy)
+kubectl exec -n web-app deploy/frontend -- curl -s -o /dev/null -w "%{http_code}\n" http://backend-svc/admin
 
-### Milestone 3: Zero-Trust eBPF Network Policy (L3/L4 Enforcement)
+# 3. Unauthorized L3/L4 lateral movement to Redis -> Expected: Operation timed out (eBPF Kernel Drop)
+kubectl exec -n web-app deploy/frontend -- nc -zv -w 2 db-svc 6379
+```
 
-- **Policy:** Created a `CiliumNetworkPolicy` so the `backend` Pod accepts only TCP port 80 traffic from the `frontend` Pod.
-- **Test:** Sent requests from an `attacker` Pod to `backend`.
-- **Result:** eBPF dropped the packets at the kernel level immediately, and nothing reached the application. Hubble UI showed the `DROPPED` status as red lines.
+**Observed Results:**
 
-> **Figure 3:** Hubble UI showing Zero-Trust L3/L4 Network Policy Enforcement and Dropped Flows
-> ![Hubble UI dropped flows](docs/04_cilium_network_policy_dropped_flows.png)
+| Test Case | Flow Path | Expected / Observed Output | Enforcement Mechanism |
+| --- | --- | --- | --- |
+| Authorized API Call | `frontend -> backend-svc:80` (`GET /`) | **`200`** (Allowed) | Cilium L7 Envoy Policy Match |
+| Restricted Admin Path | `frontend -> backend-svc:80` (`GET /admin`) | **`403`** (Denied) | Cilium L7 Envoy Proxy Drop |
+| Direct DB Lateral Attempt | `frontend -> db-svc:6379` (TCP) | **`Operation timed out`** | Cilium L3/L4 eBPF Kernel Drop |
 
-### Milestone 4: Deep Application Filtering (L7 HTTP Protocol Policy)
-
-- **Policy:** Extended the policy with HTTP-level filtering that allows only `GET /`; all other requests must be rejected.
-- **Test:**
-  - `frontend` calls `GET /` → receives **HTTP 200 OK**
-  - `frontend` calls `GET /admin` or `HEAD /` → receives **HTTP 403 Forbidden**
-  - `attacker` attempts access → blocked at L3/L4 (**timeout**)
-- **Result:** eBPF performs socket redirection through the Envoy Proxy for detailed HTTP header inspection. Hubble UI clearly separates 200 (forwarded) from 403 (dropped) results.
-
-> **Figure 4:** Cilium L7 HTTP Protocol Filtering & Observability
-> ![Cilium L7 HTTP Filtering](docs/05_cilium_l7_http_filtering.png)
+![Terminal Verification of L7 200/403 and L3/L4 Timeout](docs/04_frontend-curl-result.png)
 
 ---
 
-## 5. Summary & Key Takeaways
+### Milestone 4: Hubble UI Observability
 
-- **Performance at Scale:** eBPF eliminates the performance problems caused by routing-table bloat in iptables, giving low and consistent latency for route lookup and policy enforcement.
-- **True Defense-in-Depth:** Cilium (network-level ingress/egress control) and Falco (syscall behavior inside the host) work together to protect everything from the network perimeter to the kernel runtime.
-- **Actionable Observability:** Hubble provides real-time network debugging, letting engineers immediately tell whether a problem comes from application code (HTTP 4xx/5xx) or from a system security rule (eBPF drop).
+Hubble Relay and Hubble UI aggregate real-time eBPF flow telemetry across **`3/3 nodes`** without sidecar proxies or application code changes.
+
+- **Green `forwarded` & `redirected` flows:** Valid `frontend -> backend:80` requests (`redirected` to Envoy for L7 inspection, then `forwarded`) and `kube-dns` lookups.
+- **Solid red `dropped` line (L3/L4):** Direct `frontend -> db:6379` TCP packets dropped at the kernel layer before a connection can establish.
+- **Dashed red `dropped` line (L7):** `frontend -> backend:80` showing `-> GET /admin 0ms` verdict `dropped` by Envoy after L7 header inspection.
+
+![Hubble UI Live Service Map and L3/L4/L7 Flow Verdicts](docs/05_hubble_ui_zero_trust_l3_l4_l7.png)
+
+---
+
+### Milestone 5: Runtime Security & Automated Remediation
+
+To validate active runtime defense, a credential-theft attempt was simulated inside the running `frontend` container while Falco (`modern_ebpf`), Falcosidekick, and Falco Talon were active.
+
+**Attack Simulation Command:**
+
+```bash
+kubectl exec -n web-app deploy/frontend -- cat /etc/shadow
+```
+
+**Automated Containment Chain (`kubernetes/security/falco/talon-rules.yaml`):**
+1. **Detect:** Falco (`modern_ebpf`) captured the syscall and triggered the **`"Read sensitive file untrusted"`** rule.
+2. **Route:** Falcosidekick forwarded the alert event to Falco Talon via webhook (**HTTP POST 200**).
+3. **Contain:** Falco Talon matched **`"Terminate Pod Reading Sensitive File"`** (`k8s.ns.name=web-app`) and executed `kubernetes:terminate` with `grace_period_seconds: 0`.
+4. **Self-Heal:** Compromised pod `frontend-c48f4896d-bv2bb` was terminated immediately. The Kubernetes ReplicaSet automatically scheduled and started replacement pod `frontend-c48f4896d-4qjlj` on `cilium-worker-01` (image pull + container start in **~7 seconds**) with zero downtime or impact to `backend` or `db`.
+
+**Verification Command:**
+
+```bash
+kubectl get pods -n web-app
+kubectl get events -n web-app --sort-by='.lastTimestamp' | tail -n 10
+```
+
+![Falco Talon Auto-Termination and Kubernetes Self-Healing in ~7s](docs/06_falco_talon_auto_terminate_self_healing.png)
+
+---
+
+## 5. Repository Structure
+
+```text
+Cilium-eBPF-Hardened-Lab/
+├── cloud-init/
+│   └── common-k8s.cfg                        # VM bootstrap (swap off, sysctl, containerd, kubeadm v1.30)
+├── docs/                                     # Architecture diagram and verified PoC screenshots
+├── kubernetes/
+│   ├── apps/                                 # Hardened workload base/overlays (Kustomize)
+│   ├── argocd/                               # GitOps Application definitions (local, prod, monitoring)
+│   ├── ingress/                              # Example Ingress configuration
+│   ├── observability/                        # PrometheusRule, ServiceMonitor, Fluent Bit, Metrics Server
+│   └── security/
+│       ├── falco/talon-rules.yaml            # Falco Talon automated pod-termination rule
+│       ├── kyverno-cosign.yaml               # Image signature verification policy
+│       └── seccomp/                          # Custom Seccomp profile (block-mkdir.json) & test pod
+├── manifests/
+│   ├── 3tier-app/3tier-app.yaml              # Namespace web-app + frontend / backend / db Deployments & Services
+│   └── policies/cilium-3tier-policies.yaml   # L3/L4 & L7 CiliumNetworkPolicy definitions
+├── scripts/                                  # Operational helper scripts
+├── terraform/
+│   ├── environments/local-hob/main.tf        # 3-node KVM/libvirt cluster provisioning
+│   └── modules/                              # Reusable AWS/infra modules (vpc, network, security, compute, observability)
+├── tests/
+│   └── spike-test.js                         # k6 load / HPA spike test script
+├── README.md                                 # English documentation
+└── README.ja.md                              # Japanese documentation
+```
+
+---
+
+## 6. Quick Start & Verification
+
+```bash
+# 1. Provision the 3-node KVM cluster
+cd terraform/environments/local-hob
+terraform init && terraform apply
+
+# 2. Initialize kubeadm without kube-proxy and install Cilium + Hubble UI
+cilium install --set kubeProxyReplacement=true \
+  --set k8sServiceHost=<CONTROL_PLANE_IP> --set k8sServicePort=6443
+cilium status --wait
+cilium hubble enable --ui
+
+# 3. Deploy the 3-tier app and Zero-Trust policies
+kubectl apply -f manifests/3tier-app/3tier-app.yaml
+kubectl apply -f manifests/policies/cilium-3tier-policies.yaml
+
+# 4. Apply Falco Talon rule and verify cluster state
+kubectl get pods -n web-app
+cilium hubble ui
+```

@@ -29,6 +29,7 @@
 | **オブザーバビリティ** | **Hubble Relay & Hubble UI** | `3/3 nodes` 横断でのカーネル由来 L3/L4/L7 フロー可視化 |
 | **ランタイム脅威検知** | **Falco** (`modern_ebpf`) + **Falcosidekick** | CO-RE 対応カーネルシステムコールセンサーおよび Webhook によるアラート転送 |
 | **自動封じ込め (SOAR)** | **Falco Talon** | イベント駆動型レスポンスエンジン(`kubernetes:terminate`, `grace_period_seconds: 0`) |
+| **GitOps 継続的デリバリー** | **Argo CD** (`v3.6.7`, namespace `argocd`) | 宣言的リコンシリエーション、自動ドリフト検知および自己修復 (`selfHeal: true`) |
 | **IaC & Shift-Left 検査** | Terraform (`dmacvicar/libvirt`), Cloud-Init, Checkov, Trivy | デプロイ前の静的脆弱性・設定ミス検査を組み込んだ再現可能な基盤構築 |
 
 ### 3 層アプリケーション構成 (`namespace: web-app`)
@@ -134,20 +135,65 @@ kubectl get events -n web-app --sort-by='.lastTimestamp' | tail -n 10
 
 ---
 
-## 5. リポジトリ構成
+## 5. GitOps 継続的デリバリー (Argo CD)
+
+3 層アプリケーション、Cilium L3/L4/L7 ネットワークポリシー、および Falco Talon の自動封じ込めルールは、すべて `argocd` Namespace で稼働する **Argo CD `v3.6.7`** によって継続的に同期・管理されており、手動の `kubectl apply` による設定ドリフトを排除しています。
+
+### 管理対象アプリケーション (Managed Applications)
+
+| アプリケーション | 同期元パス (Source) | 同期先 Namespace | 同期ポリシー (Sync Policy) | ステータス |
+| --- | --- | --- | --- | --- |
+| **`web-app-zerotrust`** | `manifests/` (再帰同期: 3 層アプリ + Cilium L3/L4/L7 `CiliumNetworkPolicy`) | `web-app` | `prune: true`, `selfHeal: true`, `CreateNamespace=true` | `Synced` / `Healthy` |
+| **`falco-talon-rules`** | `kubernetes/security/falco/talon-rules-configmap.yaml` (Argo CD で宣言的に同期するためルールを Kubernetes `ConfigMap` 化) | `falco` | `prune: true`, `selfHeal: true` | `Synced` / `Healthy` |
+
+![Argo CD GitOps アプリケーションダッシュボード (Synced & Healthy)](docs/07_argocd_gitops_ui.png)
+
+### GitOps セルフヒール検証 (設定ドリフト自動修復)
+
+設定ドリフトの自動修復機能を検証するため、`web-app` Namespace 内のすべての `CiliumNetworkPolicy` リソース(`allow-backend-to-db-only` および `allow-frontend-to-backend-l7`)を意図的に削除しました。Argo CD は即座にドリフト(`OutOfSync`)を検知し、**約 10〜20 秒以内**に両ポリシーを自動再作成(`VALID: True`)して、人手を介さずゼロトラスト制御を復旧させました。
+
+**検証コマンド:**
+
+```bash
+# 1. Argo CD アプリケーションの同期・ヘルス状態を確認
+kubectl get applications -n argocd
+
+# 2. ポリシー削除によるドリフトを発生させ、自動セルフヒールを検証
+kubectl delete ciliumnetworkpolicy -n web-app --all && sleep 10 && kubectl get ciliumnetworkpolicy -n web-app
+
+# 3. Argo CD Web UI へのローカルポートフォワード
+kubectl port-forward svc/argocd-server -n argocd 8443:443
+```
+
+---
+
+## 6. リポジトリ構成
 
 ```text
 Cilium-eBPF-Hardened-Lab/
 ├── cloud-init/
 │   └── common-k8s.cfg                        # VM 初期設定 (swap 無効化, sysctl, containerd, kubeadm v1.30)
-├── docs/                                     # アーキテクチャ図および検証済み PoC スクリーンショット
+├── docs/
+│   ├── 00_ebpf_eks_falco.png                 # アーキテクチャ概要図
+│   ├── 03_cilium_policy_editor_l7_backend.png
+│   ├── 04_frontend-curl-result.png
+│   ├── 05_hubble_ui_zero_trust_l3_l4_l7.png
+│   ├── 06_falco_talon_auto_terminate_self_healing.png
+│   └── 07_argocd_gitops_ui.png               # Argo CD v3.6.7 Synced & Healthy ダッシュボード
 ├── kubernetes/
 │   ├── apps/                                 # 堅牢化ワークロードの base/overlays (Kustomize)
-│   ├── argocd/                               # GitOps Application 定義 (local, prod, monitoring)
+│   ├── argocd/
+│   │   ├── app-web-zerotrust.yaml            # manifests/ (web-app + Cilium ポリシー) 用 Argo CD Application
+│   │   ├── app-falco-talon.yaml              # Falco Talon ConfigMap ルール用 Argo CD Application
+│   │   ├── app-local.yaml
+│   │   ├── app-prod.yaml
+│   │   └── monitoring-app.yaml
 │   ├── ingress/                              # Ingress 設定サンプル
 │   ├── observability/                        # PrometheusRule, ServiceMonitor, Fluent Bit, Metrics Server
 │   └── security/
-│       ├── falco/talon-rules.yaml            # Falco Talon 自動 Pod 強制終了ルール
+│       ├── falco/
+│       │   ├── talon-rules.yaml              # Falco Talon 自動 Pod 強制終了ルール定義
+│       │   └── talon-rules-configmap.yaml    # Argo CD による宣言的同期用 ConfigMap
 │       ├── kyverno-cosign.yaml               # イメージ署名検証ポリシー
 │       └── seccomp/                          # カスタム Seccomp プロファイル (block-mkdir.json) と検証用 Pod
 ├── manifests/
@@ -165,7 +211,7 @@ Cilium-eBPF-Hardened-Lab/
 
 ---
 
-## 6. クイックスタート & 動作確認
+## 7. クイックスタート & 動作確認
 
 ```bash
 # 1. 3 ノード KVM クラスタのプロビジョニング

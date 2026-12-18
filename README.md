@@ -29,6 +29,7 @@ The reference architecture above is validated end-to-end on a dedicated **3-node
 | **Observability** | **Hubble Relay & Hubble UI** | Kernel-sourced L3/L4/L7 flow visibility across `3/3 nodes` |
 | **Runtime Detection** | **Falco** (`modern_ebpf`) + **Falcosidekick** | CO-RE kernel syscall sensor streaming alerts via HTTP webhook |
 | **Automated Remediation** | **Falco Talon** | Event-driven response engine executing `kubernetes:terminate` (`grace_period_seconds: 0`) |
+| **GitOps Continuous Delivery** | **Argo CD** (`v3.6.7`, namespace `argocd`) | Declarative reconciliation with automated drift detection and `selfHeal: true` |
 | **IaC & Shift-Left** | Terraform (`dmacvicar/libvirt`), Cloud-Init, Checkov, Trivy | Reproducible infrastructure with pre-apply static security scanning |
 
 ### 3-Tier Application Topology (`namespace: web-app`)
@@ -134,20 +135,65 @@ kubectl get events -n web-app --sort-by='.lastTimestamp' | tail -n 10
 
 ---
 
-## 5. Repository Structure
+## 5. GitOps Continuous Delivery (Argo CD)
+
+All 3-tier workloads, Cilium L3/L4/L7 policies, and Falco Talon remediation rules are continuously reconciled via **Argo CD `v3.6.7`** running in the `argocd` namespace, eliminating manual `kubectl apply` drift across the cluster.
+
+### Managed Applications
+
+| Application | Source Path | Target Namespace | Sync Policy | Status |
+| --- | --- | --- | --- | --- |
+| **`web-app-zerotrust`** | `manifests/` (recursive: 3-tier app + Cilium L3/L4/L7 `CiliumNetworkPolicy`) | `web-app` | `prune: true`, `selfHeal: true`, `CreateNamespace=true` | `Synced` / `Healthy` |
+| **`falco-talon-rules`** | `kubernetes/security/falco/talon-rules-configmap.yaml` (rules wrapped in a Kubernetes `ConfigMap` for declarative sync) | `falco` | `prune: true`, `selfHeal: true` | `Synced` / `Healthy` |
+
+![Argo CD GitOps Applications Dashboard (Synced and Healthy)](docs/07_argocd_gitops_ui.png)
+
+### GitOps Self-Heal Verification (Drift Remediation)
+
+To verify automated configuration drift remediation, all `CiliumNetworkPolicy` resources in `web-app` (`allow-backend-to-db-only` and `allow-frontend-to-backend-l7`) were intentionally deleted. Argo CD immediately detected the out-of-sync state and automatically recreated both policies (`VALID: True`) within **~10–20 seconds**, restoring Zero-Trust enforcement without manual intervention.
+
+**Verification Commands:**
+
+```bash
+# 1. Check Argo CD Applications sync & health status
+kubectl get applications -n argocd
+
+# 2. Simulate policy deletion drift and verify automatic self-heal
+kubectl delete ciliumnetworkpolicy -n web-app --all && sleep 10 && kubectl get ciliumnetworkpolicy -n web-app
+
+# 3. Access the Argo CD Web UI locally
+kubectl port-forward svc/argocd-server -n argocd 8443:443
+```
+
+---
+
+## 6. Repository Structure
 
 ```text
 Cilium-eBPF-Hardened-Lab/
 ├── cloud-init/
 │   └── common-k8s.cfg                        # VM bootstrap (swap off, sysctl, containerd, kubeadm v1.30)
-├── docs/                                     # Architecture diagram and verified PoC screenshots
+├── docs/
+│   ├── 00_ebpf_eks_falco.png                 # Architecture overview diagram
+│   ├── 03_cilium_policy_editor_l7_backend.png
+│   ├── 04_frontend-curl-result.png
+│   ├── 05_hubble_ui_zero_trust_l3_l4_l7.png
+│   ├── 06_falco_talon_auto_terminate_self_healing.png
+│   └── 07_argocd_gitops_ui.png               # Argo CD v3.6.7 Synced & Healthy dashboard
 ├── kubernetes/
 │   ├── apps/                                 # Hardened workload base/overlays (Kustomize)
-│   ├── argocd/                               # GitOps Application definitions (local, prod, monitoring)
+│   ├── argocd/
+│   │   ├── app-web-zerotrust.yaml            # Argo CD Application for manifests/ (web-app + Cilium policies)
+│   │   ├── app-falco-talon.yaml              # Argo CD Application for Falco Talon ConfigMap rules
+│   │   ├── app-local.yaml
+│   │   ├── app-prod.yaml
+│   │   └── monitoring-app.yaml
 │   ├── ingress/                              # Example Ingress configuration
 │   ├── observability/                        # PrometheusRule, ServiceMonitor, Fluent Bit, Metrics Server
 │   └── security/
-│       ├── falco/talon-rules.yaml            # Falco Talon automated pod-termination rule
+│       ├── falco/
+│       │   ├── talon-rules.yaml              # Raw Falco Talon automated pod-termination rule
+│       │   └── talon-rules-configmap.yaml    # Declarative ConfigMap synced by Argo CD
 │       ├── kyverno-cosign.yaml               # Image signature verification policy
 │       └── seccomp/                          # Custom Seccomp profile (block-mkdir.json) & test pod
 ├── manifests/
@@ -165,7 +211,7 @@ Cilium-eBPF-Hardened-Lab/
 
 ---
 
-## 6. Quick Start & Verification
+## 7. Quick Start & Verification
 
 ```bash
 # 1. Provision the 3-node KVM cluster

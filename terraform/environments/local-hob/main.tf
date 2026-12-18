@@ -43,25 +43,40 @@ resource "libvirt_network" "cilium_net" {
       hostname = "cilium-controlplane"
       ip       = "192.168.160.10"
     }
+    hosts {
+      hostname = "cilium-worker-01"
+      ip       = "192.168.160.11"
+    }
+    hosts {
+      hostname = "cilium-worker-02"
+      ip       = "192.168.160.12"
+    }
   }
 }
 
-# 4. Multi-Node Topology
+# 4. Multi-Node Topology (Tuned for 64GB RAM / 12 Cores with MLOps Workloads)
 locals {
   nodes = {
     "cilium-controlplane" = {
-      vcpu   = 4
-      memory = 12288    # 12 GB RAM
-      disk   = 42949672960
+      vcpu   = 2
+      memory = 8192        # 8 GB RAM
+      disk   = 42949672960 # 40 GB
       mac    = "52:54:00:16:00:10"
       ip     = "192.168.160.10"
     }
     "cilium-worker-01" = {
       vcpu   = 4
-      memory = 12288    # 12 GB RAM
-      disk   = 42949672960
+      memory = 16384       # 16 GB RAM (MLOps Platform & Data Tier)
+      disk   = 64424509440 # 60 GB
       mac    = "52:54:00:16:00:11"
       ip     = "192.168.160.11"
+    }
+    "cilium-worker-02" = {
+      vcpu   = 4
+      memory = 16384       # 16 GB RAM (Model Serving & Compute Workloads)
+      disk   = 64424509440 # 60 GB
+      mac    = "52:54:00:16:00:12"
+      ip     = "192.168.160.12"
     }
   }
 }

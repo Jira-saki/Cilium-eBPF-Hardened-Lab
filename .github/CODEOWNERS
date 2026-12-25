@@ -1,0 +1,8 @@
+# Platform Engineering & Security owned paths
+/terraform/             @Jira-saki
+/manifests/policies/    @Jira-saki
+/kubernetes/            @Jira-saki
+/.github/workflows/     @Jira-saki
+
+# Developer-facing application space (self-service)
+# /app/ is intentionally unassigned to platform owners here
